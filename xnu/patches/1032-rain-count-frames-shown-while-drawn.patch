@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: taynotfound <marztayron@gmail.com>
+Date: Sat, 28 Nov 2026 01:30:00 +0100
+Subject: [PATCH] rain-1032: count the ways a half-drawn frame reaches the panel
+
+The black bars and stale blocks (with sweetfb_hwscale=1) are not MDP
+underruns (1028 counted none). They look like the MDP scanning a surface
+that is still being drawn into. Three ways that can happen, now counted
+and logged every 5 s while any occurs ("RAIN FB: ..."): CoreAnimation
+swaps in a surface that is still on the panel, the MDP has not latched
+the new address after 25 ms, or the GPU is not done after 100 ms.
+Diagnostic only: nothing is shown or held differently.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b966aa3..0d855e3 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -925,6 +925,30 @@ static uint64_t sweet_fb_swap_count;
+ static uint64_t sweet_fps_wait_ns, sweet_fps_after_ns;  /* this second: latch waits, tick-to-swap */
+ static uint64_t sweet_fps_gpu_ns;                       /* this second: of the present, waiting for the GPU */
+ 
++/*
++ * rain: the three ways a frame still being drawn can reach the panel (black bars, stale blocks with
++ * the scaler on): CoreAnimation swaps in a surface the MDP is still scanning, the MDP had not
++ * latched the new address after 25 ms, or the GPU was not done after 100 ms. One line every 5 s
++ * while any of them happens.
++ */
++static uint32_t rain_fb_reused, rain_fb_latch_late, rain_fb_undrawn;
++
++static void
++rain_fb_report(void)
++{
++	static uint64_t last;
++	uint64_t now = mach_absolute_time(), ns = 0;
++
++	absolutetime_to_nanoseconds(now - last, &ns);
++	if (ns < 5000000000ull || (rain_fb_reused | rain_fb_latch_late | rain_fb_undrawn) == 0) {
++		return;
++	}
++	last = now;
++	IOLog("RAIN FB: %u swaps of a surface still on the panel, %u latch waits over 25 ms, %u frames shown before the GPU was done\n",
++	    rain_fb_reused, rain_fb_latch_late, rain_fb_undrawn);
++	rain_fb_reused = rain_fb_latch_late = rain_fb_undrawn = 0;
++}
++
+ static void
+ sweet_fps_count(void)
+ {
+@@ -985,6 +1009,14 @@ AppleCLCD::swap(const uint8_t *rec)
+ 			}
+ 		}
+ 	}
++	IOLockLock(fLock);
++	for (uint32_t i = 0; i < 4; i++) {
++		for (uint32_t j = 0; j < 4; j++) {
++			rain_fb_reused += held[i] != NULL && held[i] == fShowHold[j];
++		}
++	}
++	IOLockUnlock(fLock);
++	rain_fb_report();
+ 	/*
+ 	 * topaz GPU: a frame that is one GPU-pool surface (the window server's, drawn by the GPU, scanned
+ 	 * by the MDP itself) is shown at once rather than at the next tick of our timer, and the frame
+@@ -1079,9 +1111,11 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
+ 		sweet_hold_set(dropped, false);
+ 		uint64_t waited = mach_absolute_time(), wns = 0;  /* (present waits for the GPU too) */
+ 		present(rec);
+-		for (int t = 0; t < 250 && (fCtl0[0x18 / 4] & 0x20001) != 0; t++) {
++		int t = 0;
++		for (; t < 250 && (fCtl0[0x18 / 4] & 0x20001) != 0; t++) {
+ 			IODelay(100);                           /* until the MDP has latched it */
+ 		}
++		rain_fb_latch_late += t == 250;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
+ 		sweet_fps_wait_ns += wns;
+ 		IOLockLock(fLock);
+@@ -1624,7 +1658,7 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 	}
+ 	bool ok = false;
+ 	uint64_t gpuWaitStart = mach_absolute_time(), gpuWaitNs = 0;
+-	(void)topaz_surface_drawn(s, 100);
++	rain_fb_undrawn += !topaz_surface_drawn(s, 100);
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - gpuWaitStart, &gpuWaitNs);
+ 	sweet_fps_gpu_ns += gpuWaitNs;
+ 	if (fHwScale && s->gpuPool && s->scanoutPhys != 0 && s->bytesPerElement == 4 &&
+@@ -1788,7 +1822,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
+-		(void)topaz_surface_drawn(s, 100);
++		rain_fb_undrawn += !topaz_surface_drawn(s, 100);
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+-- 
+2.40.0
