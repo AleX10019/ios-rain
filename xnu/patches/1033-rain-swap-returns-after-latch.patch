@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: taynotfound <marztayron@gmail.com>
+Date: Sat, 28 Nov 2026 01:55:00 +0100
+Subject: [PATCH] rain-1033: a swap returns once the MDP has latched the frame
+
+W1 (1032) with the scaler on: the black bars came with 1 to 86 swaps
+in 5 s of a surface still on the panel, and no late latches or
+unfinished GPU frames. swap() queued the frame for the presenter thread
+and returned at once, so CoreAnimation drew its next frame into the
+surface the MDP was still scanning. swap() now waits (50 ms at most)
+until the presenter has shown the frame and the MDP has latched it, so
+the surface it replaces is free before CoreAnimation gets to draw again.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0d855e3..04eb113 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1040,6 +1040,17 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		memcpy(fQHeld[slot], held, sizeof(fQHeld[slot]));
+ 		fQWaiting++;
+ 		IOLockWakeup(fQLock, fQRec, true);
++		/*
++		 * rain: and back to CoreAnimation only once the MDP has latched it. Returning at once let
++		 * CoreAnimation draw its next frame into the surface still on the panel (1032 counted up
++		 * to 86 such swaps in 5 s): the black bars and stale blocks. One vsync at most.
++		 */
++		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
++		while (fQWaiting != 0) {
++			if (IOLockSleepDeadline(fQLock, &fQWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++				break;
++			}
++		}
+ 		IOLockUnlock(fQLock);
+ 		return;
+ 	}
+-- 
+2.40.0
