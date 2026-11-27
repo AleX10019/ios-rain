@@ -14,6 +14,11 @@ Xiaomi's published GPL-2.0 kernel driver (`nt36xxx`) as a hardware reference.
 HakiOS's `userland/` (<https://github.com/oosexgang/hakios-xnu-kernel>, MIT, Copyright (c) 2025-2026 the
 HakiOS authors); upstream ios-topaz built its GPU user space with a private script.
 
+`xnu/patches/1031-*` (GPU fence/free safety, surface size bound, Wi-Fi MAC on the `wlan` node) is adapted
+from the Redmi Note 11 (spes) port **[duceboy/iosv2](https://github.com/duceboy/iosv2)**, patches
+`0170`–`0172`, which in turn adapt HakiOS kernel commits `80f5042` and `7822f30`
+(<https://github.com/oosexgang/hakios-xnu-kernel>, APSL 2.0).
+
 ## HackiOS (OOSEX GANG)
 
 Much of the GPU, display, audio, Wi-Fi glue and sandbox work here started from **HackiOS**, which
