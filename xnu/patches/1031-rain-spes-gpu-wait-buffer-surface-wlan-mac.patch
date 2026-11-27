@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: taynotfound <marztayron@gmail.com>
+Date: Fri, 27 Nov 2026 23:45:00 +0100
+Subject: [PATCH] rain-1031: GPU wait/free safety, surface size bound, Wi-Fi MAC
+ on the wlan node (from spes)
+
+Taken from the Redmi Note 11 (spes, SM6225) port, github.com/duceboy/iosv2
+patches 0170-0172, which adapt oosexgang/hakios-xnu-kernel commits 80f5042
+and 7822f30 (APSL 2.0). Credit to both.
+
+- RedwoodGPU: a wait on a fence that was never issued is refused (it could
+  make gpuWait() declare the GPU dead for every client); the wait's end is
+  worked out with overflow checks; freeBuffer() empties the handle before
+  gpuWait() lets go of the lock, so a double close cannot free twice; the
+  submission log no longer reads an empty array.
+- SweetSurface: a plane's default size in 64 bits, bounded.
+- RedwoodWLAN: the controller is an IONetworkController/IOEthernetController
+  and the radio's MAC goes on the device tree's wlan node as
+  local-mac-address, so MobileGestalt does not wait up to 5 s per lookup.
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index a4e5569..d29d59c 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -263,10 +263,17 @@ static uint64_t
+ millisecondsUntil(const struct msm_timespec * when)
+ {
+ 	uint64_t now;
+-	int64_t left;
++	int64_t left, end;
+ 
+ 	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
+-	left = when->seconds * (int64_t) NSEC_PER_SEC + when->nanoseconds - (int64_t) now;
++	/* the seconds are the caller's: a number too big to be nanoseconds is a time far ahead (or far behind), not a wrapped one (spes 0171, from HackiOS 7822f30) */
++	if (__builtin_mul_overflow(when->seconds, (int64_t) NSEC_PER_SEC, &end) || __builtin_add_overflow(end, when->nanoseconds, &end)) {
++		return when->seconds > 0 && when->nanoseconds >= 0 ? GPU_PATIENCE_MS : 0;
++	}
++	if (end <= 0) {
++		return 0;                       /* (the clock's reading is never negative: this is past) */
++	}
++	left = end - (int64_t) now;
+ 	if (left <= 0) {
+ 		return 0;
+ 	}
+@@ -482,9 +489,22 @@ RedwoodGPUUserClient::start(IOService * provider)
+  * written, and must not be somebody else's by then.
+  */
+ void
+-RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
++RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ {
+-	bool busy = redwood_gpu_ready() && b->fence != 0 && !redwood_gpu_done(b->fence);
++	struct gpu_buffer saved = *slot;
++	struct gpu_buffer * b = &saved;
++	bool busy;
++
++	/*
++	 * gpuWait() below lets go of the lock: take the buffer out of its handle first and work on a copy, so that
++	 * a second close of the same handle (or the client's closing) cannot free the same memory and address twice.
++	 * (spes 0171, from HackiOS 7822f30)
++	 */
++	slot->memory = NULL;
++	slot->surface = NULL;
++	fBufferCount--;
++	fBufferBytes -= b->size;
++	busy = redwood_gpu_ready() && b->fence != 0 && !redwood_gpu_done(b->fence);
+ 
+ 	if (busy && fLeftCount == GPU_LEFT) {
+ 		busy = !gpuWait(b->fence, 1000);        /* (nowhere to keep it: this one is waited for) */
+@@ -526,10 +546,6 @@ RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
+ 			b->surface->release();
+ 		}
+ 	}
+-	b->memory = NULL;
+-	b->surface = NULL;
+-	fBufferCount--;
+-	fBufferBytes -= b->size;
+ }
+ 
+ /* The buffers that were given back early and that the GPU is done with now: freed. With the lock held. */
+@@ -1124,7 +1140,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	}
+ 	if (fSubmits++ < 4) {
+ 		IOLog("RedwoodGPU: submission %u: %u command buffers, the first at %#llx, %u words\n", request->fence, count,
+-		    addresses[0], words[0]);
++		    count != 0 ? addresses[0] : 0ull, count != 0 ? words[0] : 0u);
+ 	}
+ 	/* every five seconds in which something was submitted: how much, and what it cost here */
+ 	gGPUStat.submissions++;
+@@ -1281,6 +1297,12 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 	case kMsmWaitFence:
+ 		waitBegan = mach_absolute_time();
+ 		IOLockLock(gGPULock);
++		/* a fence that was never issued is never done: refuse it, so that waiting for it cannot make gpuWait() declare the GPU dead for every client (spes 0171) */
++		if ((int32_t)(r.waitFence.fence - redwood_gpu_last()) > 0) {
++			IOLockUnlock(gGPULock);
++			ret = kIOReturnBadArgument;
++			break;
++		}
+ 		patience = millisecondsUntil(&r.waitFence.timeout);
+ 		if (!gpuWait(r.waitFence.fence, patience)) {
+ 			ret = kIOReturnTimeout;
+diff --git a/iokit/Kernel/arm/RedwoodWLAN.cpp b/iokit/Kernel/arm/RedwoodWLAN.cpp
+index 89d8840..23e7728 100644
+--- a/iokit/Kernel/arm/RedwoodWLAN.cpp
++++ b/iokit/Kernel/arm/RedwoodWLAN.cpp
+@@ -18,11 +18,27 @@
+  *     service can be the one the system routes through -- which wifid waits for after a join
+  *     ("failed to become routable interface") before Settings ticks the network.
+  *
+- * So: a controller of the class IO80211Controller under the platform, and below it one object
+- * that is both, an IONetworkInterface with wifid's properties. Both classes are ours, named as
+- * IO80211Family and IONetworkingFamily name theirs; neither has anything but properties.
++ *   - MobileGestalt, which lsd asks for the Wi-Fi address of every bundle it registers, looks the
++ *     address up as the property local-mac-address of the device tree's "wlan" node, as a phone
++ *     has it; without that it waits, up to 5 s every time, for a service of the class
++ *     IONetworkController under that node. With neither, each such question cost 5 s, and a
++ *     LaunchServices database rebuilt in full (a first boot on an empty data volume) takes hours,
++ *     SpringBoard waiting. (HackiOS hakios.wlan.cpp, commit 80f5042; the port is
++ *     github.com/oosexgang/hakios-xnu-kernel, APSL 2.0.)
++ *
++ * So: a controller of the class IO80211Controller -- an IOEthernetController and so an
++ * IONetworkController, as in IO80211Family -- under the "wlan" node (the platform when there is
++ * none), the radio's address on that node as local-mac-address, and below the controller one
++ * object that is both, an IONetworkInterface with wifid's properties. The classes are ours, named
++ * as IO80211Family and IONetworkingFamily name theirs; none has anything but properties.
++ *
++ * On spes the "wlan" node is under arm-io (tools/mkadt.py), and the platform expert publishes
++ * nubs for the top level only, so there is no service of that name to place the controller
++ * under. The node is still in the device tree, and the address is set there, which is the
++ * property MobileGestalt reads first; the controller then goes under the platform as before.
+  */
+ 
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOService.h>
+@@ -32,12 +48,26 @@
+ 
+ extern "C" void RedwoodWLANStart(const char * interface, const uint8_t * address);
+ 
+-class IO80211Controller : public IOService
++class IONetworkController : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkController);
++};
++
++OSDefineMetaClassAndStructors(IONetworkController, IOService);
++
++class IOEthernetController : public IONetworkController
++{
++	OSDeclareDefaultStructors(IOEthernetController);
++};
++
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
++
++class IO80211Controller : public IOEthernetController
+ {
+ 	OSDeclareDefaultStructors(IO80211Controller);
+ };
+ 
+-OSDefineMetaClassAndStructors(IO80211Controller, IOService);
++OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
+ 
+ class IONetworkInterface : public IOService
+ {
+@@ -87,28 +117,67 @@ publish(IOService * service, IOService * provider, const char * name)
+ 	return service;
+ }
+ 
++/*
++ * The device tree's "wlan" node. A platform that publishes nodes as nubs (HackiOS) has a
++ * service of that name; spes does not, and the node itself is looked up in the device tree.
++ * Retained.
++ */
++static IORegistryEntry *
++wlanNode(void)
++{
++	OSDictionary * match = IOService::nameMatching("wlan");
++	IOService * service = match != NULL ? IOService::copyMatchingService(match) : NULL;
++	OSIterator * found;
++	IORegistryEntry * node = NULL;
++
++	OSSafeReleaseNULL(match);
++	if (service != NULL) {
++		return service;
++	}
++	found = IODTFindMatchingEntries(IORegistryEntry::getRegistryRoot(), kIODTRecursive, "('wlan')");
++	if (found != NULL) {
++		node = (IORegistryEntry *) found->getNextObject();
++		if (node != NULL) {
++			node->retain();         /* (the iterator's set lets go of it) */
++		}
++		found->release();
++	}
++	return node;
++}
++
+ /* Once, when the interface of a radio exists. */
+ void
+ RedwoodWLANStart(const char * interface, const uint8_t * address)
+ {
+ 	IOService * platform = IOService::getPlatform();
++	IORegistryEntry * node = wlanNode();
++	IOService * provider = OSDynamicCast(IOService, node);
+ 	IO80211Controller * controller = OSTypeAlloc(IO80211Controller);
+ 	RedwoodWLAN * wlan = OSTypeAlloc(RedwoodWLAN);
+ 	OSData * mac;
+ 	OSNumber * number;
+ 
++	if (provider == NULL) {
++		provider = platform;            /* (spes: the node is under arm-io and no nub was made) */
++	}
+ 	if (platform == NULL || controller == NULL || wlan == NULL || !controller->init() || !wlan->init()) {
+ 		OSSafeReleaseNULL(controller);
+ 		OSSafeReleaseNULL(wlan);
++		OSSafeReleaseNULL(node);
+ 		IOLog("RedwoodWLAN: cannot create the services\n");
+ 		return;
+ 	}
+ 	if ((mac = OSData::withBytes(address, 6)) != NULL) {
+ 		controller->setProperty("IOMACAddress", mac);
++		if (node != NULL) {
++			node->setProperty("local-mac-address", mac);     /* where MobileGestalt reads it first */
++		}
+ 		mac->release();
+ 	}
+ 	controller->setProperty("IOBuiltin", true);
+-	if ((controller = (IO80211Controller *) publish(controller, platform, "RedwoodWLANController")) == NULL) {
++	controller = (IO80211Controller *) publish(controller, provider, "RedwoodWLANController");
++	OSSafeReleaseNULL(node);
++	if (controller == NULL) {
+ 		wlan->release();
+ 		IOLog("RedwoodWLAN: the controller did not start\n");
+ 		return;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 83644fe..64ceef5 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -602,8 +602,17 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 			p->bytesPerRow = sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
+ 			    sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
+ 			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
+-			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
+-			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
++			uint32_t given = sweet_dict_u32(pd, "IOSurfacePlaneSize", 0);
++			uint64_t derived = (uint64_t)p->bytesPerRow * sweet_div_up(p->height, p->elementHeight);
++
++			if (given == 0) {
++				/* (in 64 bits: a stride of the caller's times the rows can pass 32; spes 0172, from HackiOS 7822f30) */
++				if (derived > SWEET_SURFACE_MAX_ALLOC) {
++					return kIOReturnNoMemory;
++				}
++				given = (uint32_t)derived;
++			}
++			p->size = given;
+ 			next = sweet_round_upage((uint64_t)p->offset + p->size);
+ 			if ((uint64_t)p->offset + p->size > end) {
+ 				end = (uint64_t)p->offset + p->size;
+-- 
+2.40.0
