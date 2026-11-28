@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: taynotfound <marztayron@gmail.com>
+Date: Sat, 28 Nov 2026 02:20:00 +0100
+Subject: [PATCH] rain-1037: GPU submissions also wait for the frame just replaced
+
+With 1035 the black lines came back. The vsync tick moves the frame it
+replaces to fRetireHold right after writing the new address, and the
+MDP scans that frame until the next vsync; rain_fb_wait_off_panel only
+looked at fShowHold, so the GPU could draw into it while it was scanned.
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 07851e3..c9532d9 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -971,7 +971,12 @@ rain_fb_wait_off_panel(SweetSurface *s, uint32_t ms)
+ 		bool on = false;
+ 		IOLockLock(fb->fLock);
+ 		for (uint32_t j = 0; j < 4; j++) {
+-			on |= fb->fShowHold[j] == s;
++			/*
++			 * rain-1037: and the frame just replaced. The vsync tick (showPending's path) moves it
++			 * to fRetireHold as soon as the new address is written; the MDP scans it until the
++			 * next vsync. 1035 let the GPU draw into it then: the black lines came back.
++			 */
++			on |= fb->fShowHold[j] == s || fb->fRetireHold[j] == s;
+ 		}
+ 		IOLockUnlock(fb->fLock);
+ 		if (!on) {
+-- 
+2.40.0
