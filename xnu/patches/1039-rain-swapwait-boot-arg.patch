@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: taynotfound <marztayron@gmail.com>
+Date: Sat, 28 Nov 2026 02:30:00 +0100
+Subject: [PATCH] rain-1039: rain_swapwait, how far CoreAnimation may run ahead
+
+The black lines are back with 1035/1037 although every GPU wait for a
+surface still on the panel succeeded; only 1033 (swap returns once the
+MDP latched the frame) removed them, but it was slow. boot-arg
+rain_swapwait: 0 two frames may wait (1035), 1 (default) one frame may
+wait, 2 back only after the latch (1033).
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c9532d9..adf836e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1067,9 +1067,21 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	if (directEligible(rec, held) && fQLock != NULL) {
+ 		AbsoluteTime deadline;
+ 		clock_interval_to_deadline(200, kMillisecondScale, &deadline);
++		/*
++		 * rain-1039: boot-arg rain_swapwait. 0: back at once, two frames may wait (1035); 1 (default):
++		 * one frame may wait, so CoreAnimation is at most one frame ahead of the panel; 2: back only
++		 * once the MDP has latched this frame (1033: no black lines, but slow).
++		 */
++		static int swapwait = -1;
++		if (swapwait < 0) {
++			uint32_t v = 1;
++			(void)PE_parse_boot_argn("rain_swapwait", &v, sizeof(v));
++			swapwait = v > 2 ? 1 : (int)v;
++		}
++		unsigned qmax = swapwait == 0 ? 2 : 1;
+ 		IOLockLock(fQLock);
+-		while (fQWaiting >= 2) {
+-			if (IOLockSleepDeadline(fQLock, &fQWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fQWaiting >= 2) {
++		while (fQWaiting >= qmax) {
++			if (IOLockSleepDeadline(fQLock, &fQWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fQWaiting >= qmax) {
+ 				IOLockUnlock(fQLock);
+ 				sweet_hold_set(held, false);    /* (the presenter is stuck: this frame is lost) */
+ 				return;
+@@ -1085,6 +1097,14 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		 * frame (no black bars, but slow); now only a GPU submission that names a surface still on
+ 		 * the panel waits (rain_fb_wait_off_panel, from RedwoodGPU).
+ 		 */
++		if (swapwait == 2) {
++			clock_interval_to_deadline(50, kMillisecondScale, &deadline);
++			while (fQWaiting != 0) {
++				if (IOLockSleepDeadline(fQLock, &fQWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++					break;
++				}
++			}
++		}
+ 		IOLockUnlock(fQLock);
+ 		return;
+ 	}
+-- 
+2.40.0
