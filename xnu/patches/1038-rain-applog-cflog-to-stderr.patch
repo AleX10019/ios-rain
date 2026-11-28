@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: taynotfound <marztayron@gmail.com>
+Date: Sat, 28 Nov 2026 02:35:00 +0100
+Subject: [PATCH] rain-1038: applog_name programs also get CFLOG_FORCE_STDERR=1
+
+mediaserverd and com.apple.Safari.History die of uncaught NSExceptions
+whose reasons never reach the log: os_log alone (OS_ACTIVITY_DT_MODE)
+does not carry CFLog/NSLog. tools/patch-launchd-plist.py used the same
+pair of variables.
+
+---
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 7527e84..094c5e1 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5884,8 +5884,10 @@ exec_extract_strings(struct image_params *imgp)
+ 	}
+ 
+ 	/* topaz: os_log on standard error for the programs applog_name names (see exec_applog_path) */
+-	if (exec_applog_oslog(imgp)) {
+-		error = exec_add_user_string(imgp, CAST_USER_ADDR_T("OS_ACTIVITY_DT_MODE=YES"), UIO_SYSSPACE, TRUE);
++	/* rain-1038: and CFLog/NSLog too (CFLOG_FORCE_STDERR), for the reasons of uncaught NSExceptions */
++	for (int e = 0; e < 2 && exec_applog_oslog(imgp); e++) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(e == 0 ? "OS_ACTIVITY_DT_MODE=YES" : "CFLOG_FORCE_STDERR=1"),
++		    UIO_SYSSPACE, TRUE);
+ 		if (error) {
+ 			goto bad;
+ 		}
+-- 
+2.40.0
