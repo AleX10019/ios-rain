@@ -47,7 +47,7 @@ values in the shim and `tools/mkadt.py`, `build-rain/`, and the porting log
 | Keys | Volume and lock keys work. Volume up + down for 3 s reboots into fastboot (0989); Power + Volume down for 3 s shuts down cleanly (1012) |
 | Clock | Works (1006): the PM6125 RTC plus boot arg `rtc_off` (the RTC is read-only to Linux/XNU and resets when the battery runs flat). Set the timezone by hand in Settings > General > Date & Time (automatic needs a location fix) |
 | Live log | Works: `sweetusb=2` (from `fastboot boot`) or `sweetusb=3` (also powers USB up itself, for boots from `boot_a`, 1006/1007) makes the phone a USB network device that streams the kernel log |
-| Battery | Works: SH366101 gauge at SE1 `0x55` (level, voltage, current, temperature; 0997–1002) |
+| Battery | Works: SH366101 gauge at SE1 `0x55` (level, voltage, current, temperature; 0997–1002); iOS shows the percentage |
 | Charging | Works: SMB1351 charger, high-current mode on wall chargers (1001); a PC port stays at 500 mA |
 | Vibration | Works (GPIO 36, 0991) |
 | Audio | **Works** with `adsp=1`: rain's own ADSP firmware (APR/Elite), AFE, SoundWire codec, AW87390 amp (0990, 1003, 1008), iOS through the RedwoodAudio HAL plug-in and Apple's VirtualAudio router. `adsp_tone=N` plays a test chime at boot (1009) |
