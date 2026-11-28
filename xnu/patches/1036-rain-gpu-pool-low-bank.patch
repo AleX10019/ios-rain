@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: taynotfound <marztayron@gmail.com>
+Date: Sat, 28 Nov 2026 02:05:00 +0100
+Subject: [PATCH] rain-1036: six more GPU pool chunks from the low DDR bank
+
+Safari filled the 448 MB GPU pool; backboardd crashed on the failed
+allocation and SpringBoard restarted. The low DDR bank (0x40000000 +
+989 MiB) is not iOS RAM; past the Linux device tree's last fixed region
+(0x60000000 + 0x3900000) it is free. Chunks 7-12 now come from
+0x64000000-0x7C000000: 832 MB in all.
+
+---
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index f17b662..d901bc4 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -166,11 +166,37 @@ kbuf_pa(struct kbuf *b, uint64_t off)
+  * and 2 GiB for the kernel, iOS ran out of memory (PosterBoard's wallpapers: 1300 pages free,
+  * icons garbled, a hang) while the 256 MB below the pool went unused.
+  */
++/*
++ * rain-1036: Safari filled the 448 MB (01:52:06, "GPU pool full"), backboardd crashed on the
++ * failed allocation and SpringBoard restarted. Six more chunks come from the low DDR bank
++ * (0x40000000 + 989 MiB, unused by iOS): 0x64000000-0x7C000000. The Linux device tree
++ * (khaje.dtsi) has its last fixed region there at 0x60000000 + 0x3900000 ("removed_region");
++ * everything after it is CMA, which only Linux uses. 832 MB in all.
++ */
+ #define GPU_POOL_BASE       0x80000000ull
+ #define GPU_POOL_SIZE       0x1c000000ull       /* rain: 7 chunks */
++#define GPU_POOL_LOW_BASE   0x64000000ull
++#define GPU_POOL_LOW_SIZE   0x18000000ull       /* rain-1036: 6 chunks */
+ #define GPU_POOL_UNIT       0x10000ull          /* 64 KB */
+ #define GPU_POOL_CHUNK      0x4000000ull        /* 64 MB: mapped on first use (1 GB at once is more IO space than there is) */
+-#define GPU_POOL_CHUNKS     (GPU_POOL_SIZE / GPU_POOL_CHUNK)
++#define GPU_POOL_HIGH_CHUNKS (GPU_POOL_SIZE / GPU_POOL_CHUNK)
++#define GPU_POOL_CHUNKS     (GPU_POOL_HIGH_CHUNKS + GPU_POOL_LOW_SIZE / GPU_POOL_CHUNK)
++#define GPU_POOL_MB         ((GPU_POOL_SIZE + GPU_POOL_LOW_SIZE) >> 20)
++
++/* chunks 0-6 at 0x80000000, 7-12 at 0x64000000 */
++static uint64_t
++gpu_chunk_base(unsigned c)
++{
++	return c < GPU_POOL_HIGH_CHUNKS ? GPU_POOL_BASE + c * GPU_POOL_CHUNK
++	       : GPU_POOL_LOW_BASE + (c - GPU_POOL_HIGH_CHUNKS) * GPU_POOL_CHUNK;
++}
++
++static unsigned
++gpu_chunk_of(uint64_t pa)
++{
++	return pa >= GPU_POOL_BASE ? (unsigned)((pa - GPU_POOL_BASE) / GPU_POOL_CHUNK)
++	       : (unsigned)(GPU_POOL_HIGH_CHUNKS + (pa - GPU_POOL_LOW_BASE) / GPU_POOL_CHUNK);
++}
+ static uint8_t *gpu_chunk_va[GPU_POOL_CHUNKS];
+ static bool gpu_pool_ready;
+ static struct { uint64_t start, size; } pool_free[2048];
+@@ -259,7 +285,7 @@ topaz_gpu_pool_alloc(uint64_t size, void **va)
+ 	if (!gpu_pool_ready) {
+ 		/* one range per chunk, a unit short so that neighbours never merge: no buffer crosses a chunk */
+ 		for (uint64_t c = 0; c < GPU_POOL_CHUNKS; c++) {
+-			range_free(pool_free, &pool_free_count, 2048, GPU_POOL_BASE + c * GPU_POOL_CHUNK, GPU_POOL_CHUNK - GPU_POOL_UNIT);
++			range_free(pool_free, &pool_free_count, 2048, gpu_chunk_base((unsigned)c), GPU_POOL_CHUNK - GPU_POOL_UNIT);
+ 		}
+ 		gpu_pool_ready = true;
+ 	}
+@@ -267,15 +293,15 @@ topaz_gpu_pool_alloc(uint64_t size, void **va)
+ 	if (pa == 0) {
+ 		static unsigned told;
+ 		if (told++ < 5) {
+-			IOLog("TopazAdreno: GPU pool full (%llu MB), %llu KB not given\n", GPU_POOL_SIZE >> 20, size >> 10);
++			IOLog("TopazAdreno: GPU pool full (%llu MB), %llu KB not given\n", GPU_POOL_MB, size >> 10);
+ 		}
+ 		return 0;
+ 	}
+-	unsigned c = (unsigned)((pa - GPU_POOL_BASE) / GPU_POOL_CHUNK);
++	unsigned c = gpu_chunk_of(pa);
+ 	if (gpu_chunk_va[c] == NULL) {
+ 		IOLog("TopazAdreno: GPU pool chunk %u of %llu in use\n", c + 1, GPU_POOL_CHUNKS);
+ 		/* in the kernel map, not the small IO submap ml_io_map uses (64 MB there failed) */
+-		IOMemoryDescriptor *md = topaz_gpu_pool_md(GPU_POOL_BASE + c * GPU_POOL_CHUNK, GPU_POOL_CHUNK);
++		IOMemoryDescriptor *md = topaz_gpu_pool_md(gpu_chunk_base(c), GPU_POOL_CHUNK);
+ 		IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
+ 		if (map != NULL) {
+ 			gpu_chunk_va[c] = (uint8_t *)map->getVirtualAddress();     /* (kept for good, with md) */
+@@ -288,7 +314,7 @@ topaz_gpu_pool_alloc(uint64_t size, void **va)
+ 		}
+ 	}
+ 	if (va != NULL) {
+-		*va = gpu_chunk_va[c] + (pa - GPU_POOL_BASE - c * GPU_POOL_CHUNK);
++		*va = gpu_chunk_va[c] + (pa - gpu_chunk_base(c));
+ 	}
+ 	return pa;
+ }
+@@ -305,7 +331,8 @@ static void
+ pool_give_back(uint64_t pa, uint64_t size)
+ {
+ 	size = (size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1);
+-	if (pa >= GPU_POOL_BASE && pa + size <= GPU_POOL_BASE + GPU_POOL_SIZE) {
++	if ((pa >= GPU_POOL_BASE && pa + size <= GPU_POOL_BASE + GPU_POOL_SIZE) ||
++	    (pa >= GPU_POOL_LOW_BASE && pa + size <= GPU_POOL_LOW_BASE + GPU_POOL_LOW_SIZE)) {
+ 		range_free(pool_free, &pool_free_count, 2048, pa, size);
+ 	}
+ }
+-- 
+2.40.0
