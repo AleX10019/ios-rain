@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: taynotfound <marztayron@gmail.com>
+Date: Sat, 28 Nov 2026 02:30:00 +0100
+Subject: [PATCH] rain-1035: wait only for surfaces still on the panel
+
+1033 made every swap wait for the MDP latch: no black bars, but the
+UI became slow. The swap returns at once again; a GPU submission that
+names a surface the panel still shows waits for it to be let go (50 ms
+at most). Counted in the RAIN FB line.
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index d29d59c..3755f94 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -46,6 +46,8 @@
+ 
+ #include "SweetSurface.h"
+ 
++extern "C" void rain_fb_wait_off_panel(SweetSurface * s, uint32_t ms);   /* SweetFramebuffer.cpp, rain-1035 */
++
+ extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
+ bool topaz_surface_drawn(SweetSurface * surface, uint64_t milliseconds);
+ 
+@@ -1041,6 +1043,28 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		ret = kIOReturnVMError;
+ 		goto out;
+ 	}
++	/*
++	 * rain-1035: a surface the panel still shows is not drawn into until the display has latched the
++	 * next frame (the black bars). Only such a submission waits; outside gGPULock, which the display
++	 * takes to wait for the GPU before it shows a frame.
++	 */
++	{
++		SweetSurface * shown[8];
++		uint32_t n = 0;
++
++		IOLockLock(gGPULock);
++		for (uint32_t i = 0; i < request->nr_bos && n < 8; i++) {
++			struct gpu_buffer * b = buffer(bos[i].handle);
++
++			if (b != NULL && b->surface != NULL) {
++				shown[n++] = b->surface;
++			}
++		}
++		IOLockUnlock(gGPULock);
++		for (uint32_t i = 0; i < n; i++) {
++			rain_fb_wait_off_panel(shown[i], 50);
++		}
++	}
+ 	IOLockLock(gGPULock);
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 04eb113..07851e3 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -932,6 +932,7 @@ static uint64_t sweet_fps_gpu_ns;                       /* this second: of the p
+  * while any of them happens.
+  */
+ static uint32_t rain_fb_reused, rain_fb_latch_late, rain_fb_undrawn;
++static uint32_t rain_fb_waits, rain_fb_wait_late;       /* rain-1035 */
+ 
+ static void
+ rain_fb_report(void)
+@@ -940,13 +941,46 @@ rain_fb_report(void)
+ 	uint64_t now = mach_absolute_time(), ns = 0;
+ 
+ 	absolutetime_to_nanoseconds(now - last, &ns);
+-	if (ns < 5000000000ull || (rain_fb_reused | rain_fb_latch_late | rain_fb_undrawn) == 0) {
++	if (ns < 5000000000ull || (rain_fb_reused | rain_fb_latch_late | rain_fb_undrawn | rain_fb_waits | rain_fb_wait_late) == 0) {
+ 		return;
+ 	}
+ 	last = now;
+-	IOLog("RAIN FB: %u swaps of a surface still on the panel, %u latch waits over 25 ms, %u frames shown before the GPU was done\n",
+-	    rain_fb_reused, rain_fb_latch_late, rain_fb_undrawn);
+-	rain_fb_reused = rain_fb_latch_late = rain_fb_undrawn = 0;
++	IOLog("RAIN FB: %u swaps of a surface still on the panel, %u latch waits over 25 ms, %u frames shown before the GPU was done; "
++	    "%u GPU submissions waited for the panel, %u in vain\n",
++	    rain_fb_reused, rain_fb_latch_late, rain_fb_undrawn, rain_fb_waits, rain_fb_wait_late);
++	rain_fb_reused = rain_fb_latch_late = rain_fb_undrawn = rain_fb_waits = rain_fb_wait_late = 0;
++}
++
++/*
++ * rain-1035: called by RedwoodGPU before a submission that names surface `s`: while `s` is still on
++ * the panel (the MDP scans it until it latches the next frame, a vsync at most), drawing into it
++ * shows half-drawn pixels (the black bars). Compares pointers only (`s` is not touched).
++ */
++static AppleCLCD *rain_fb_main;
++extern "C" void rain_fb_wait_off_panel(SweetSurface *s, uint32_t ms);
++
++extern "C" void
++rain_fb_wait_off_panel(SweetSurface *s, uint32_t ms)
++{
++	AppleCLCD *fb = rain_fb_main;
++
++	if (fb == NULL || fb->fLock == NULL || s == NULL) {
++		return;
++	}
++	for (uint32_t t = 0; t <= ms; t++) {
++		bool on = false;
++		IOLockLock(fb->fLock);
++		for (uint32_t j = 0; j < 4; j++) {
++			on |= fb->fShowHold[j] == s;
++		}
++		IOLockUnlock(fb->fLock);
++		if (!on) {
++			rain_fb_waits += t != 0;
++			return;
++		}
++		IOSleep(1);
++	}
++	rain_fb_wait_late++;
+ }
+ 
+ static void
+@@ -999,6 +1033,7 @@ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	sweet_fps_count();
++	rain_fb_main = this;
+ 	SweetSurface *held[4] = {};
+ 	uint32_t mask = get32(rec, 0x104);
+ 	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
+@@ -1041,16 +1076,10 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		fQWaiting++;
+ 		IOLockWakeup(fQLock, fQRec, true);
+ 		/*
+-		 * rain: and back to CoreAnimation only once the MDP has latched it. Returning at once let
+-		 * CoreAnimation draw its next frame into the surface still on the panel (1032 counted up
+-		 * to 86 such swaps in 5 s): the black bars and stale blocks. One vsync at most.
++		 * rain-1035: back to CoreAnimation at once again. 1033 waited here for the latch on every
++		 * frame (no black bars, but slow); now only a GPU submission that names a surface still on
++		 * the panel waits (rain_fb_wait_off_panel, from RedwoodGPU).
+ 		 */
+-		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+-		while (fQWaiting != 0) {
+-			if (IOLockSleepDeadline(fQLock, &fQWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+-				break;
+-			}
+-		}
+ 		IOLockUnlock(fQLock);
+ 		return;
+ 	}
+-- 
+2.40.0
