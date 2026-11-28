@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: taynotfound <marztayron@gmail.com>
+Date: Sat, 28 Nov 2026 04:00:00 +0100
+Subject: [PATCH] rain-1040: publish DisplayPipe alignment and stride as dictionaries
+
+mediaserverd reads DisplayPipePlaneBaseAlignment[PlaneBaseAlignmentLinear]
+and DisplayPipeStrideRequirements[StrideLinearHorizontal]. A plain number
+made it throw on every video frame, so video playback crashed.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index adf836e..cfef18d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -627,7 +627,24 @@ AppleCLCD::start(IOService *provider)
+ 	publishModes();
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/* rain-1040: CoreMedia reads these as dictionaries; a plain number made
++	 * mediaserverd throw -[__NSCFNumber objectForKey:] on every video frame. */
++	{
++		OSDictionary *d = OSDictionary::withCapacity(1);
++		OSNumber *n = OSNumber::withNumber(64ULL, 32);
++		if (d && n) {
++			d->setObject("PlaneBaseAlignmentLinear", n);
++			setProperty("DisplayPipePlaneBaseAlignment", d);
++		}
++		OSSafeReleaseNULL(d);
++		d = OSDictionary::withCapacity(1);
++		if (d && n) {
++			d->setObject("StrideLinearHorizontal", n);
++			setProperty("DisplayPipeStrideRequirements", d);
++		}
++		OSSafeReleaseNULL(d);
++		OSSafeReleaseNULL(n);
++	}
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+-- 
+2.40.0
+
