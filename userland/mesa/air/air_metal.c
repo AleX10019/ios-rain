@@ -57,6 +57,7 @@
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/u_inlines.h"
+#include "util/u_upload_mgr.h"
 #include "util/u_sampler.h"
 #include "util/u_debug.h"
 
@@ -2470,7 +2471,9 @@ buffer_offset_ok(const struct rwa_device *device, const struct air_resource *r,
           what, offset, b->size);
       return -1;
    }
-   if (r->kind == AIR_RESOURCE_DEVICE_BUFFER &&
+   /* rain: a `device` buffer the shader only reads is uploaded like a `constant` one
+    * (bind_stage): WebKit's GPU process binds path_stroke_round_join_vert_lph's at 21792 */
+   if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && r->write &&
        offset % device->ssbo_offset_align != 0) {
       say(why, why_size, "%s is bound at offset %zu, and %s declares it in the `device` "
                          "address space, whose offsets this GPU fetches in multiples of "
@@ -3565,6 +3568,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
     */
    struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS] = { 0 };
    unsigned num_ssbo = 0, writable = 0;
+   /* copies of read-only `device` buffers at offsets this GPU cannot fetch from */
+   struct pipe_resource *ssbo_copies[PIPE_MAX_SHADER_BUFFERS] = { 0 };
 
    /* and each texture as the kind of view its own instructions ask for. A read-only
     * texture stays a texture: Metal's read() on one becomes a txf, a texture fetch, so
@@ -3635,6 +3640,27 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
           */
          sb[r->index].buffer_offset = (unsigned)boffset;
          sb[r->index].buffer_size = b->size - MIN2(b->size, boffset);
+         if (!r->write && boffset % device->ssbo_offset_align != 0) {
+            /* rain: read-only, so a copy loses nothing (buffer_offset_ok). shortcut: the
+             * copy is of what the CPU sees now; a GPU write earlier in the same command
+             * buffer would not be in it -- upgrade to an offset uniform if one shows up. */
+            size_t left = b->size - MIN2(b->size, boffset);
+            size_t want = r->size && r->size <= left ? r->size : left;
+            unsigned uoff = 0;
+
+            pipe_resource_reference(&ssbo_copies[r->index], NULL);
+            u_upload_data(pipe->stream_uploader, 0, (unsigned)want, device->ssbo_offset_align,
+                          (const char *)b->map + boffset, &uoff, &ssbo_copies[r->index]);
+            if (!ssbo_copies[r->index]) {
+               say(why, why_size, "%s: no room to copy buffer %u (%zu bytes at offset %zu, "
+                                  "which this GPU cannot fetch from)", name, r->index, want,
+                   boffset);
+               return -1;
+            }
+            sb[r->index].buffer = ssbo_copies[r->index];
+            sb[r->index].buffer_offset = uoff;
+            sb[r->index].buffer_size = (unsigned)want;
+         }
          num_ssbo = MAX2(num_ssbo, r->index + 1);
          if (r->write)
             writable |= 1u << r->index;
@@ -3796,8 +3822,12 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       num_samplers = MAX2(num_samplers, i + 1);
    }
 
-   if (num_ssbo)
+   if (num_ssbo) {
+      u_upload_unmap(pipe->stream_uploader);
       pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
+      for (unsigned i = 0; i < num_ssbo; i++)
+         pipe_resource_reference(&ssbo_copies[i], NULL);
+   }
    if (num_views)
       pipe->set_sampler_views(pipe, stage, 0, num_views, 0, false, views);
    if (num_images)
