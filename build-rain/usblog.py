@@ -9,4 +9,4 @@ s.bind(('0.0.0.0', 5140))
 out.write(f'--- listening {time.strftime("%H:%M:%S")} ---\n'.encode())
 while True:
     data, _ = s.recvfrom(65536)
-    out.write(data)
+    out.write(data.replace(b"\n", b"\n" + time.strftime("%H:%M:%S ").encode()))

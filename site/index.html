@@ -43,9 +43,11 @@ footer { margin-top: 40px; font-size: 14px; color: #a3b3b9; }
   <li><span>✅</span>Clock</li>
   <li><span>✅</span>Power off</li>
   <li><span>✅</span>Live kernel log over USB</li>
-  <li><span>🔧</span>Black lines on screen (fix in testing)</li>
-  <li><span>🔧</span>Notification prompts repeat</li>
-  <li><span>❌</span>Video playback / YouTube</li>
+  <li><span>✅</span>Wallpaper is kept after a reboot</li>
+  <li><span>🔧</span>Black lines on screen under load</li>
+  <li><span>🔧</span>Safari: complex pages stay blank (fix built)</li>
+  <li><span>🔧</span>Video playback / YouTube (fix built)</li>
+  <li><span>❌</span>Notification prompts repeat</li>
   <li><span>❌</span>Bluetooth</li>
   <li><span>❌</span>Photos and Files</li>
   <li><span>❌</span>Battery percentage</li>
@@ -55,8 +57,13 @@ footer { margin-top: 40px; font-size: 14px; color: #a3b3b9; }
 <ul>
   <li class="m">
     <time>2026-11-28</time>
+    <h3>Video crash found, more memory for the GPU</h3>
+    <p>YouTube crashed because the system media service expected display settings in a different format. Fix built (patch 1040), not tested yet. Safari no longer restarts the home screen: the GPU gets 832 MB instead of 448 MB. A fix for blank web pages is built. The black lines are still there: waiting for every frame removes them but makes iOS slow.</p>
+  </li>
+  <li class="m">
+    <time>2026-11-27</time>
     <h3>Black lines: cause found</h3>
-    <p>Frames reached the screen while iOS was still drawing into them. A fix (patch 1033) is being tested. YouTube crashes because apps have no OpenGL ES yet.</p>
+    <p>Frames reached the screen while the GPU was still drawing into them.</p>
   </li>
   <li class="m">
     <time>2026-11-27</time>

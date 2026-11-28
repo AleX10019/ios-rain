@@ -205,3 +205,43 @@ Kernel boot args for milestone 1 must NOT include `ufsrw=1`/`rootrw=1`: every UF
 - The phone's bootloader reports `rain`; Xiaomi's firmware is labelled `fog`. The dtbo has a dedicated RAIN overlay, so the
   hardware description matches, but which of the three panels this unit has is unknown until it boots.
 - None of ios-topaz's scripts or patches have been run or fully read yet.
+
+## 2026-11-27/28: patches 1032–1040 (lines, Safari, video)
+
+Boot images are built with the session's `mk.sh` and `build-rain/rain-ios-2g5.adt`; the
+boot-args line is limited to 608 characters (about 455 are taken before ours).
+
+| Patch | What | Result on the phone |
+| --- | --- | --- |
+| 1032 | count half-drawn frames reaching the panel | diagnostics |
+| 1033 | each swap waits for the MDP latch (panel really switched) | **lines gone, but slow** |
+| 1034 | GPU pool down to `0x80000000`, 2.5 GiB for iOS (`rain-ios-2g5.adt`) | works |
+| 1035 | wait only for surfaces still on the panel | faster; lines back ("probably never gone") |
+| 1036 | GPU pool +6×64 MB from the low DDR bank (`0x64000000`), 832 MB total | works; Safari no longer fills the pool and restarts SpringBoard |
+| 1037 | GPU submissions also wait for the frame just replaced (`fRetireHold`) | lines still there |
+| 1038 | `applog_name` programs also get `CFLOG_FORCE_STDERR=1` | did not show NSException reasons |
+| 1039 | boot arg `rain_swapwait` (0: 2 queued, 1 default: 1 queued, 2: wait like 1033) | default 1: lines still there; 2 not tested yet |
+| 1040 | `DisplayPipePlaneBaseAlignment` / `DisplayPipeStrideRequirements` as dictionaries | CI 46094264523, not tested yet |
+
+Observed:
+- **Video:** with `sweetscan=mediaserverd` the kernel printed the heap strings of the
+  aborting process: `NSInvalidArgumentException -[__NSCFNumber objectForKey:]` thrown in
+  `_FigGetAlignmentForIOSurfaceOutputToDisplayService` (from `vq_EnqueueFrame`). It reads
+  `DisplayPipePlaneBaseAlignment["PlaneBaseAlignmentLinear"]` and
+  `DisplayPipeStrideRequirements["StrideLinearHorizontal"]` (CFNumber, default 64) from the
+  `getH3clcdService` node. We published a plain number since 0046. 1040 fixes it.
+- **Safari blank pages:** WebKit's GPU process binds device buffers at offsets the Adreno
+  cannot fetch (e.g. `path_stroke_round_join_vert_lph` at 21792). Userland commit `0fac4ba`
+  (CI 46093502086, artifact staged in `userland/out-gpu`) uploads read-only buffers at
+  unaligned offsets; needs `sudo bash build-rain/install-gpu-root.sh` and a userdata flash.
+  A second problem is open: surfaces that wrap the process's own memory get no drawable
+  (`0xe00002c7` in `userland/metal/redwooddrawable.m`), needs a fallback.
+- **Lines:** every submit-time wait succeeds, yet lines show under load. Guess (unverified):
+  CPU writes or buffers without a surface reach the panel unwaited. Next test: `rain_swapwait=2`.
+- **Notifications:** the Allow prompt loops whatever the answer. The servers
+  (`com.apple.usernotifications.*`, `aps`) run inside SpringBoard (launchd.plist); none of the
+  other ports (hackios-fog-release, iosv2, willow-hackios, topaz) fixes it. Cause unknown.
+- Wallpaper choice now survives reboots.
+
+Next: boot 1040 with `rain_swapwait=2` after the userdata flash with the new GPU user space;
+check YouTube, Safari and the lines in one boot.

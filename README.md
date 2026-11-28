@@ -38,7 +38,7 @@ values in the shim and `tools/mkadt.py`, `build-rain/`, and the porting log
 | --- | --- |
 | Boot | Works, **without a PC**: stock Xiaomi ABL boots the shim (boot image v4) from `boot_a`, which starts XNU on Gold core `0x100`. The bootloader does not count down retries for slot a. `boot_a` still holds an image from 2026-11-12; today's fixes are tested with `fastboot boot` only |
 | CPU | The four Cortex-A73 cores (`cpus=4`) |
-| Memory | 2 GiB for the kernel (the `0xC0000000` bank, `build-rain/rain-ios-2g.adt`); GPU pool below it (0985), modem pool at `0xBC000000` (0999); 64 MB for device mappings (1008) |
+| Memory | 2.5 GiB for iOS from `0xA0000000` (`build-rain/rain-ios-2g5.adt`, 1034); modem at `0x9C000000`; GPU pool of 832 MB: 448 MB at `0x80000000` plus 384 MB from the low DDR bank at `0x64000000` (1036, Safari filled the old 448 MB and restarted the home screen); 64 MB for device mappings (1008) |
 | Storage | Works. UFS at `0x4804000`; the iOS root is flashed as a 16 GB HFS+ image and grows itself to all of `userdata` (~110 GB) on first boot (`hfs-grow`, a one-shot launchd job) |
 | iOS userland | Works. iPhone X 16.7.16 (20H392) root; lock screen, home screen, Settings. The first boot after flashing `userdata` sits on the Apple logo for about 15 minutes. About and Date & Time work: the crash-looping `fairplayd.H2` and `bluetoothd` jobs are removed (locationd waited forever on FairPlay). The default lock-screen wallpapers (CollectionsPoster, AegirPoster) are kept from starting (1013, boot arg `rain_noexec`): they filled the 768 MB surface cap and crash-looped, so the lock screen is plain. Settings > General > Shut Down powers off (1011); with USB plugged in the phone starts again by itself |
 | Display | Works: `sweetfb_fit=3` scales the 1125×2436 canvas to 740×1650 and cuts 10 columns off each side; `sweetfb_hwscale=1` does it in the display controller's own scaler (no CPU copy, 1006) |
@@ -52,12 +52,17 @@ values in the shim and `tools/mkadt.py`, `build-rain/`, and the porting log
 | Vibration | Works (GPIO 36, 0991) |
 | Audio | **Works** with `adsp=1`: rain's own ADSP firmware (APR/Elite), AFE, SoundWire codec, AW87390 amp (0990, 1003, 1008), iOS through the RedwoodAudio HAL plug-in and Apple's VirtualAudio router. `adsp_tone=N` plays a test chime at boot (1009) |
 | Brightness | Works with `sweetbl=1` (1004, 1014): the slider sets the panel over DSI (DCS 0x51); the backlight publishes `IODisplayParameters` so CoreBrightness drives it instead of dimming in software. 57 fps with it on |
-| Wi-Fi | **Works** with `modem=1 wifi=1` (1015): the modem boots from `modem_a` (firmware, tftp files and `bdwlan.bin` found by name in its FAT), WCN3950 firmware WLAN.HL.3.2.4 reaches mission mode, scans 2.4 and 5 GHz, joins WPA2 networks; iOS Settings and Safari work over it. Do not add `modem_watch=1` (it stops serving the modem after N seconds). Known: the AP drops the link after a few minutes (reason 16, group rekey not answered); WPA2-PSK only; slow pages |
+| Wi-Fi | **Works** with `modem=1 wifi=1` (1015): the modem boots from `modem_a` (firmware, tftp files and `bdwlan.bin` found by name in its FAT), WCN3950 firmware WLAN.HL.3.2.4 reaches mission mode, scans 2.4 and 5 GHz, joins WPA2 networks; iOS Settings and Safari work over it. Do not add `modem_watch=1` (it stops serving the modem after N seconds). Signal bars show. Known: WPA2-PSK only; slow pages |
+| Black lines | **Not fixed.** Black/garbled lines appear under load (Discord, Safari, scrolling). They come from the panel showing a frame the GPU is still writing. Only 1033 (every swap waits for the panel to switch) removed them, and it was slow; 1035/1037/1039 (cheaper waits) did not. Boot arg `rain_swapwait=2` (1039) restores the 1033 behaviour for testing |
+| Safari, web content | **Not working:** complex pages stay blank. WebKit's GPU process binds Metal buffers at offsets the Adreno cannot read; userland commit `0fac4ba` copies those (built, not yet tested on the phone). Some WebKit surfaces wrap process memory and get no drawable (`0xe00002c7`), still open |
+| Video (YouTube) | **Crashes:** mediaserverd throws `-[__NSCFNumber objectForKey:]` on every frame because the display published `DisplayPipePlaneBaseAlignment` as a number; CoreMedia wants dictionaries. Fixed in 1040 (built, not yet tested) |
+| Notifications | **Broken:** the "Allow notifications" prompt returns endlessly, whatever the answer. The notification server runs inside SpringBoard; cause unknown |
+| Wallpaper | Works: the chosen wallpaper is kept across reboots |
 | Cellular, Bluetooth, camera, sensors | Not started (sensors: [docs/SENSORS-rain.md](docs/SENSORS-rain.md)) |
 
 ### Next
 
-Wi-Fi rekeying (the link drops after minutes) and speed; Bluetooth (a real driver, then bluetoothd back); the final kernel in `boot_a` with sound, clock, USB power-up, power-off, brightness and Wi-Fi.
+Test 1040 (video) and the Metal buffer copy (Safari); find the real cause of the black lines without the slow 1033 wait; the notification prompt loop; then Bluetooth and the final kernel in `boot_a`.
 
 Security is off, as upstream: permissive AMFI and sandbox, no data protection.
 
