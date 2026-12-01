@@ -13,12 +13,12 @@ if [ -f "$R" ]; then
 	K=$(cd "$(dirname "$R")" && pwd)/$(basename "$R")
 	mkdir -p "xnu/out-$N" && [ "$K" = "$P/xnu/out-$N/kernel.development.sweet" ] || cp "$K" "xnu/out-$N/kernel.development.sweet"
 else
-	gh run watch "$R" -R taynotfound/ios-rain --exit-status -i 30 >/dev/null
-	rm -rf "xnu/out-$N" && gh run download "$R" -R taynotfound/ios-rain -n xnu-kernel -D "xnu/out-$N"
+	gh run watch "$R"  --exit-status -i 30 >/dev/null
+	rm -rf "xnu/out-$N" && gh run download "$R"  -n xnu-kernel -D "xnu/out-$N"
 	(cd "xnu/out-$N" && sha256sum -c SHA256SUMS)
 fi
-FW=research/fw-fog/novatek_ts_fw.bin
-python3 tools/mkpayload.py "xnu/out-$N/kernel.development.sweet" build-rain/rain-ios-2g.adt "build-rain/payload-$T.bin" \
+FW=build-rain/fw/focaltech_ts_fw_xinli.bin
+python3 tools/mkpayload.py "xnu/out-$N/kernel.development.sweet" build-rain/rain-ios-2g5.adt "build-rain/payload-$T.bin" \
   ${FW:+$( [ -f "$FW" ] && echo --blob TouchFW=$FW )} \
   --cmdline "debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 sweettouch=0 sweetchg=0 sweetfb_noshadow=1 sweetfb_fit=3 raintouch=1 sweettouchdelay=0 raintouchpause=0 sweetfb_noconsole=1 sweetfb_hz=60 gpu=1 gpu_mhz=600 $4" >/dev/null
 PATH=$P/build-rain/bin:$PATH MKBOOTIMG=mkbootimg bash shim/build.sh "$P/build-rain/payload-$T.bin" >/dev/null 2>&1
